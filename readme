@@ -1,0 +1,33 @@
+Script logger.py
+================
+
+configurer: BROKER, TOPIC, ...
+
+Lancer en service systemd (démarrage auto)
+
+sudo vi /etc/systemd/system/gplug-logger.service
+
+[Unit]
+Description=GPlug MQTT Logger
+After=network.target mosquitto.service
+
+[Service]
+ExecStart=/usr/bin/python3 /home/pi/gPlug/logger.py
+Restart=on-failure
+User=pi
+
+[Install]
+WantedBy=multi-user.target
+
+
+Activation
+----------
+sudo systemctl daemon-reload
+sudo systemctl enable gplug-logger
+sudo systemctl start gplug-logger
+sudo systemctl status gplug-logger
+
+Vérification
+------------
+
+tail -f /home/pi/gPlug/data/energy.csv
