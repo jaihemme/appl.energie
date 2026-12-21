@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Collecte SolarEdge pour Cottens (Python 3.9+, macOS ou Linux).
+"""SolarEdge Monitoring V2, accès propriétaire (Python 3.9+).
 
-Définir SOLAREDGE_SITE_ID et SOLAREDGE_API_KEY dans l'environnement ou
-dans ~/.config/cottens/solar.env (une affectation NOM=valeur par ligne).
-Exemple : python3 logger_solar.py --data-dir ./data --once --days 7
-
-solar.csv et solar_AAAA-MM-JJ.csv : début du quart en heure suisse,
-production en Wh et puissance moyenne calculée en W.
-solar_overview.json : dernière puissance publiée et cumuls du site.
-Lancer une seule instance par site. Le quota local ne voit pas les autres clients.
+Créer une application Site Access avec SITE_DATA, origine http://localhost:8080
+et redirection http://localhost:8080/oauth/callback. Dans ~/.config/cottens/solar.env
+définir SOLAREDGE_SITE_ID, SOLAREDGE_CLIENT_ID et SOLAREDGE_CLIENT_SECRET.
+Lancer avec --authorize --once, puis sans ces options pour la collecte continue.
+Utiliser un seul collecteur par site et garder les jetons hors du dépôt.
 """
+import secrets
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs, urlsplit
+from datetime import timezone
 import argparse
 import csv
 import fcntl
@@ -29,8 +30,6 @@ from zoneinfo import ZoneInfo
 TZ = ZoneInfo("Europe/Zurich")
 DAY = timedelta(days=1)
 HEADER = ["timestamp", "energy_wh", "average_power_w"]
-LIMIT = 260  # Réserve de 40 appels sur 300, fenêtre glissante de 24 h.
-
 
 @contextmanager
 def atomic(path):
@@ -50,36 +49,107 @@ def save(path, obj):
         json.dump(obj, out, indent=2, allow_nan=False)
 
 
+
 def reserve(path):
+    """Garde une marge sous 2 000 crédits et 10 appels/minute."""
     now = time.time()
     calls = json.loads(path.read_text()) if path.exists() else []
-    calls = [t for t in calls if t > now - 86400]
-    if len(calls) >= LIMIT:
-        logging.warning("Plafond local de %d appels sur 24 h atteint", LIMIT)
-        raise RuntimeError("Quota local atteint")
-    save(path, calls + [now])  # Même les appels en échec sont comptés.
+    calls = sorted(t for t in calls if t > now - 31 * 86400)
+    if len(calls) >= 1950:
+        raise SystemExit("Plafond local de 1 950 appels sur 31 jours atteint.")
+    if len(calls) >= 9:
+        time.sleep(max(0, calls[-9] + 61 - now))
+    save(path, calls + [time.time()])
+
+
+def request(path, token=None, payload=None):
+    conn = HTTPSConnection("monitoringapi.solaredge.com", timeout=30)
+    headers = {"Accept": "application/json"}
+    try:
+        if payload:
+            headers["Content-Type"] = "application/json"
+            conn.request("POST", "/v2/" + path, json.dumps(payload), headers)
+        else:
+            headers["Authorization"] = "Bearer " + token
+            conn.request("GET", "/v2/" + path, headers=headers)
+        response = conn.getresponse()
+        if response.status == 200:
+            return json.load(response)
+        logging.error("SolarEdge V2 %s HTTP %s", path.split("?")[0], response.status)
+        if response.status == 401 and not payload:
+            raise PermissionError
+        if response.status in (400, 401, 403, 404, 410):
+            raise SystemExit("Vérifier les identifiants V2, le site et SITE_DATA. Relancer --authorize si nécessaire.")
+        raise RuntimeError("API indisponible ou limite atteinte")
+    finally:
+        conn.close()
+
+
+def authorize(client, site):
+    nonce = secrets.token_hex(24)
+    params = dict(client_id=client, scope="SITE_DATA", state=nonce, external_id=nonce,
+                  redirect_uri="http://localhost:8080/oauth/callback")
+    url = "https://connect.solaredge.com/authorize?" + urlencode(params)
+
+    class Callback(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass  # Le code OAuth est confidentiel.
+
+        def do_GET(self):
+            parsed = urlsplit(self.path)
+            q = dict((k, v[0]) for k, v in parse_qs(parsed.query).items())
+            if (parsed.path != "/oauth/callback" or q.get("site_id") != site
+                    or not q.get("code") or q.get("state", q.get("external_id")) != nonce):
+                self.send_error(400, "Site ou autorisation incorrecte")
+                return
+            self.server.code = q["code"]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(b"Code recu. Fermez cet onglet et consultez le terminal.")
+
+    with HTTPServer(("127.0.0.1", 8080), Callback) as server:
+        server.timeout = 2
+        server.code = None
+        print("Ouvrir sur la même machine ou via un tunnel SSH vers le port 8080 :", url, sep="\n", flush=True)
+        deadline = time.monotonic() + 600
+        while not server.code and time.monotonic() < deadline:
+            server.handle_request()
+        if not server.code:
+            raise SystemExit("Délai dépassé. Relancer --authorize.")
+        return server.code
 
 
 class API:
-    def __init__(self, folder, site, key):
-        self.folder, self.site, self.key = folder, site, key
+    def __init__(self, folder, site, client, secret, cache):
+        self.folder, self.site, self.cache = folder, site, cache
+        self.credentials = dict(client_id=client, client_secret=secret)
+
+    def exchange(self, **grant):
+        reserve(self.folder / ".solar_calls.json")
+        data = request("oauth2/token", payload={**self.credentials, **grant})
+        tokens = dict(access_token=data["access_token"], refresh_token=data["refresh_token"],
+                      expires=time.time() + int(data["expires_in"]), site=self.site)
+        save(self.cache, tokens)
+        return tokens
 
     def get(self, endpoint, **params):
-        query = urlencode(dict(params, api_key=self.key))
-        conn = HTTPSConnection("monitoringapi.solaredge.com", timeout=30)
-        reserve(self.folder / ".solar_calls.json")
-        try:
-            conn.request("GET", f"/site/{self.site}/{endpoint}?{query}",
-                         headers={"Accept": "application/json"})
-            response = conn.getresponse()
-            if response.status != 200:
-                logging.error("SolarEdge %s : HTTP %s", endpoint, response.status)
-                if response.status in (401, 403, 404):
-                    raise SystemExit("Vérifier la clé et les droits du site SolarEdge.")
-                raise RuntimeError("Réponse HTTP invalide")
-            return json.load(response)[endpoint]
-        finally:
-            conn.close()
+        tokens = json.loads(self.cache.read_text())
+        if tokens["site"] != self.site:
+            raise SystemExit("Site différent. Relancer --authorize.")
+        path = f"sites/{self.site}/{endpoint}"
+        if params:
+            path += "?" + urlencode(params)
+        for attempt in range(2):
+            if attempt or tokens["expires"] <= time.time() + 90:
+                tokens = self.exchange(grant_type="refresh_token", refresh_token=tokens["refresh_token"])
+            reserve(self.folder / ".solar_calls.json")
+            try:
+                return request(path, token=tokens["access_token"])
+            except PermissionError:
+                if attempt:
+                    raise SystemExit("Autorisation refusée. Relancer --authorize.")
 
 
 def archive(folder, day):
@@ -122,67 +192,94 @@ def merge(path, updates):
             writer.writerow([stamp, *rows[stamp]])
 
 
-def energy(api, start, end, now):
-    result = api.get("energy", timeUnit="QUARTER_OF_AN_HOUR",
-                     startDate=start.isoformat(), endDate=end.isoformat())
-    if result["unit"] != "Wh" or result["timeUnit"] != "QUARTER_OF_AN_HOUR":
-        raise ValueError("Unité ou période inattendue")
+
+def energy(api, start, end, today):
+    params = {"from": start.isoformat(), "to": end.isoformat(), "resolution": "QUARTER_HOUR"}
+    result = api.get("energy", **params)
+    factor = {"WH": 1, "KWH": 1000, "MWH": 1000000}[result["unit"].upper()]
+    if result["resolution"] != "QUARTER_HOUR":
+        raise ValueError("Résolution inattendue")
     days = {}
     for item in result["values"]:
-        stamp = datetime.fromisoformat(item["date"])
-        value = item.get("value")
-        if value is None or not start <= stamp.date() <= end:
+        stamp = datetime.fromisoformat(item["timestamp"].replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            raise ValueError("Décalage horaire absent")
+        if item.get("value") is None or not start <= stamp < end:
             continue
-        if stamp.replace(tzinfo=TZ).timestamp() + 900 > now.timestamp():
-            continue  # Ne pas figer une période encore ouverte.
-        wh = float(value)
-        if not math.isfinite(wh) or wh < 0:
-            continue
-        days.setdefault(stamp.date(), {})[stamp.isoformat()] = (wh, wh * 4)
+        wh = float(item["value"]) * factor
+        if math.isfinite(wh) and wh >= 0:
+            local = stamp.astimezone(TZ)
+            days.setdefault(local.date(), {})[local.isoformat()] = (wh, wh * 4)
     for day, rows in days.items():
-        path = api.folder / "solar.csv" if day == now.date() else archive(api.folder, day)
+        path = api.folder / "solar.csv" if day == today else archive(api.folder, day)
         merge(path, rows)
     logging.info("%s au %s : %d quarts reçus", start, end, sum(map(len, days.values())))
+
+
+def overview(api, now):
+    today = now.date()
+    month = today.replace(day=1)
+    total = daily = 0.0
+    count = 0
+    latest = None
+    for i in range(today.day):
+        day = month + i * DAY
+        path = api.folder / "solar.csv" if day == today else archive(api.folder, day)
+        if not path.exists():
+            continue
+        with path.open() as f:
+            for row in csv.DictReader(f):
+                total += float(row["energy_wh"])
+                count += 1
+                if day == today:
+                    daily += float(row["energy_wh"])
+                    latest = row
+    snapshot = dict(fetched_at=now.isoformat(timespec="seconds"),
+                    timestamp=latest["timestamp"] if latest else None,
+                    power_w=float(latest["average_power_w"]) if latest else None,
+                    power_basis="quarter_hour_average", today_wh=daily if latest else None,
+                    month_wh=total if count else None, month_samples=count)
+    path = api.folder / "solar_overview.json"
+    old = json.loads(path.read_text()) if path.exists() else {}
+    if old.get("lifetime_checked") == str(today):
+        snapshot.update(lifetime_wh=old["lifetime_wh"], lifetime_checked=str(today))
+    else:
+        life = api.get("lifetime-energy")
+        factor = {"WH": 1, "KWH": 1000, "MWH": 1000000}[life["unit"].upper()]
+        snapshot.update(lifetime_wh=float(life["energy"]) * factor, lifetime_checked=str(today))
+    save(path, snapshot)
 
 
 def collect(api, days):
     now = datetime.now(TZ)
     today = now.date()
-    last = rotate(api.folder, today)
-    overview = api.get("overview")
-    snapshot = {
-        "timestamp": datetime.fromisoformat(overview["lastUpdateTime"]).isoformat(),
-        "fetched_at": now.isoformat(timespec="seconds"),
-        "power_w": overview["currentPower"].get("power"),
-        "today_wh": overview["lastDayData"].get("energy"),
-        "month_wh": overview["lastMonthData"].get("energy"),
-        "lifetime_wh": overview["lifeTimeData"].get("energy"),
-    }
-    save(api.folder / "solar_overview.json", snapshot)
-    logging.info("Mesure %s : %s W", snapshot["timestamp"], snapshot["power_w"])
-    marker = api.folder / ".solar_sync"
+    end = datetime.fromtimestamp(int(now.timestamp()) // 900 * 900, timezone.utc)
+    marker = api.folder / ".solar_v2_sync"
+    start = end - timedelta(hours=12)
     if marker.exists():
-        last = min(last, date.fromisoformat(marker.read_text()))
-    start = min(last, today - DAY * (days - 1))
-    with atomic(marker) as out:
-        out.write(start.isoformat())
-    end = today
-    while end >= start:
-        begin = max(start, end - 6 * DAY)
-        energy(api, begin, end, now)
-        end = begin - DAY
-    with atomic(marker) as out:
-        out.write(today.isoformat())
+        start = min(start, datetime.fromisoformat(marker.read_text()))
+    if days:
+        midnight = datetime.combine(today - (days - 1) * DAY, datetime.min.time(), TZ)
+        start = min(start, midnight.astimezone(timezone.utc)) if marker.exists() else midnight.astimezone(timezone.utc)
+    rotate(api.folder, today)
+    while start < end:
+        stop = min(end, start + timedelta(hours=12))
+        energy(api, start, stop, today)
+        with atomic(marker) as out:
+            out.write(stop.isoformat())
+        start = stop
+    overview(api, now)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data-dir", type=Path, default=Path("/home/pi/gPlug/data"))
     parser.add_argument("--env-file", type=Path, default=Path("~/.config/cottens/solar.env"))
+    parser.add_argument("--authorize", action="store_true", help="Autorisation initiale OAuth V2")
     parser.add_argument("--once", action="store_true", help="Un seul cycle")
-    parser.add_argument("--days", type=int, default=4, help="Jours initiaux, aujourd’hui inclus (1 à 365)")
+    parser.add_argument("--days", type=int, default=None, help="Jours initiaux, aujourd’hui inclus (1 à 365)")
     args = parser.parse_args()
-    if not 1 <= args.days <= 365:
+    if args.days is not None and not 1 <= args.days <= 365:
         parser.error("--days doit être compris entre 1 et 365")
     config = args.env_file.expanduser()
     values = {}
@@ -193,23 +290,32 @@ def main():
                 values[name.strip()] = value.strip().strip("'\x22")
     values.update(os.environ)
     site = values.get("SOLAREDGE_SITE_ID", "").strip()
-    key = values.get("SOLAREDGE_API_KEY", "").strip()
-    if not site.isdigit() or not key:
-        parser.error("Configurer SOLAREDGE_SITE_ID et SOLAREDGE_API_KEY")
+    client = values.get("SOLAREDGE_CLIENT_ID", "").strip()
+    secret = values.get("SOLAREDGE_CLIENT_SECRET", "").strip()
+    if not site.isdigit() or not client or not secret:
+        parser.error("V2 : définir SOLAREDGE_SITE_ID, SOLAREDGE_CLIENT_ID et SOLAREDGE_CLIENT_SECRET")
+    cache = Path.home() / ".config" / "cottens" / f"tokens-{site}.json"
+    cache.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     folder = args.data_dir.expanduser()
     folder.mkdir(parents=True, exist_ok=True)
-    api = API(folder, site, key)
+    api = API(folder, site, client, secret, cache)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    with (folder / ".solar.lock").open("a") as lock:
+    with cache.with_suffix(".lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             parser.error("Une collecte solaire est déjà active dans ce dossier")
-        days = args.days
+        if args.authorize:
+            api.exchange(grant_type="authorization_code", code=authorize(client, site),
+                         redirect_uri="http://localhost:8080/oauth/callback")
+            logging.info("Autorisation SolarEdge enregistrée")
+        if not cache.exists():
+            parser.error("Première connexion : ajouter --authorize")
+        days = args.days or (0 if (folder / ".solar_v2_sync").exists() else 4)
         while True:
             try:
                 collect(api, days)
-                days = 2  # Relire la veille pour intégrer les corrections tardives.
+                days = 0
             except (OSError, HTTPException, ValueError, TypeError, KeyError, RuntimeError, AttributeError) as exc:
                 # Ne jamais journaliser l'URL, qui contient la clé.
                 logging.error("Échec de collecte (%s)", type(exc).__name__)
@@ -217,7 +323,7 @@ def main():
                     return 1
             if args.once:
                 return 0
-            time.sleep(900)
+            time.sleep(2700)
 
 
 if __name__ == "__main__":
@@ -225,3 +331,4 @@ if __name__ == "__main__":
         raise SystemExit(main())
     except KeyboardInterrupt:
         pass
+
