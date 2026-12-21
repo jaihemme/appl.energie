@@ -97,12 +97,21 @@ def authorize(client, site):
 
         def do_GET(self):
             parsed = urlsplit(self.path)
-            q = dict((k, v[0]) for k, v in parse_qs(parsed.query).items())
-            if (parsed.path != "/oauth/callback" or q.get("site_id") != site
-                    or not q.get("code") or q.get("state", q.get("external_id")) != nonce):
-                self.send_error(400, "Site ou autorisation incorrecte")
+            if parsed.path not in ("/", "/oauth/callback"):
+                self.send_error(404, "Chemin OAuth inconnu")
                 return
-            self.server.code = q["code"]
+            q = parse_qs(parsed.query, keep_blank_values=True)
+            if q.get("site_id") != [site]:
+                self.send_error(400, "Site absent ou different de SOLAREDGE_SITE_ID")
+                return
+            if q.get("state", q.get("external_id")) != [nonce]:
+                self.send_error(400, "Session incorrecte. Utilisez le dernier lien du terminal")
+                return
+            codes = q.get("code", [])
+            if len(codes) != 1 or not codes[0]:
+                self.send_error(400, "Code OAuth absent ou ambigu")
+                return
+            self.server.code = codes[0]
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
