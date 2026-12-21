@@ -62,6 +62,34 @@ def reserve(path):
     save(path, calls + [time.time()])
 
 
+def oauth_error(response, grant):
+    """Traduire les erreurs connues sans recopier de données confidentielles."""
+    try:
+        body = json.load(response)
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        return "OAuth : réponse d’erreur illisible."
+    error = str(body.get("error", ""))
+    description = str(body.get("error_description", "")).lower()
+    if error == "invalid_client":
+        return ("OAuth invalid_client : vérifier SOLAREDGE_CLIENT_ID et SOLAREDGE_CLIENT_SECRET "
+                "de la même application. Les variables d’environnement priment sur solar.env.")
+    if "redirect" in description:
+        return "OAuth : vérifier l’adresse de redirection par défaut dans la console SolarEdge."
+    if error in ("invalid_request", "invalid_grant"):
+        if grant == "refresh_token":
+            return f"OAuth {error} : renouvellement refusé. Relancer --authorize."
+        if "invalid code" in description or error == "invalid_grant":
+            return f"OAuth {error} : code refusé ou expiré. Relancer --authorize avec un nouveau lien."
+        return "OAuth invalid_request : requête d’échange refusée."
+    if error == "invalid_scope":
+        return "OAuth invalid_scope : vérifier la permission SITE_DATA dans l’application SolarEdge."
+    if error in ("unauthorized_client", "unsupported_grant_type", "access_denied"):
+        return f"OAuth {error} : vérifier la configuration Site Access."
+    return "OAuth : échec de l’échange sans motif reconnu."
+
+
 def request(path, token=None, payload=None):
     conn = HTTPSConnection("monitoringapi.solaredge.com", timeout=30)
     headers = {"Accept": "application/json"}
@@ -76,6 +104,8 @@ def request(path, token=None, payload=None):
         if response.status == 200:
             return json.load(response)
         logging.error("SolarEdge V2 %s HTTP %s", path.split("?")[0], response.status)
+        if payload and response.status in (400, 401, 403):
+            raise SystemExit(oauth_error(response, payload["grant_type"]))
         if response.status == 401 and not payload:
             raise PermissionError
         if response.status in (400, 401, 403, 404, 410):
@@ -87,8 +117,8 @@ def request(path, token=None, payload=None):
 
 def authorize(client, site):
     nonce = secrets.token_hex(24)
-    params = dict(client_id=client, scope="SITE_DATA", state=nonce, external_id=nonce,
-                  redirect_uri="http://localhost:8080/oauth/callback")
+    # SolarEdge utilise la redirection enregistrée pour cette application.
+    params = dict(client_id=client, external_id=nonce)
     url = "https://connect.solaredge.com/authorize?" + urlencode(params)
 
     class Callback(BaseHTTPRequestHandler):
@@ -315,8 +345,7 @@ def main():
         except BlockingIOError:
             parser.error("Une collecte solaire est déjà active dans ce dossier")
         if args.authorize:
-            api.exchange(grant_type="authorization_code", code=authorize(client, site),
-                         redirect_uri="http://localhost:8080/oauth/callback")
+            api.exchange(grant_type="authorization_code", code=authorize(client, site))
             logging.info("Autorisation SolarEdge enregistrée")
         if not cache.exists():
             parser.error("Première connexion : ajouter --authorize")
