@@ -72,14 +72,62 @@ def read_day(day, previous):
     return quarters, last, counters
 
 
+def solar_day(day):
+    """Les CSV SolarEdge indiquent le début du quart en heure suisse."""
+    bins = [None] * 96
+    name = "solar.csv" if day == date.today() else f"solar_{day}.csv"
+    try:
+        with open(os.path.join(DATA_DIR, name), newline="", encoding="utf-8-sig") as source:
+            for row in csv.DictReader(source):
+                try:
+                    stamp = datetime.fromisoformat(row["timestamp"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                wh = number(row.get("energy_wh"))
+                if stamp.date() == day and stamp.minute % 15 == 0 and wh is not None and wh >= 0:
+                    bins[stamp.hour * 4 + stamp.minute // 15] = wh / 1000
+    except FileNotFoundError:
+        pass
+    return bins
+
+
+def measured_sum(values):
+    valid = [v for v in values if v is not None]
+    return round(sum(valid), 6) if valid else None
+
+
 def dashboard(days, end):
     start = end - timedelta(days=days - 1)
     _, _, previous = read_day(start - timedelta(days=1), {})
     labels = []
     series = {flow: [] for flow in FLOWS}
+    production, consumption, shared, own = [], [], [], []
+    latest_flow = dict(solar=None, home=None, draw=None, export=None, label=None)
     for i in range(days):
         day = start + timedelta(days=i)
         quarters, last, previous = read_day(day, previous)
+        pv = solar_day(day)
+        home = [None] * 96
+        for slot, generated in enumerate(pv):
+            if generated is None:
+                continue
+            draw, export = (quarters[key][slot] for key in FLOWS)
+            stamp = datetime.combine(day, datetime.min.time()) + timedelta(minutes=15 * slot)
+            latest_flow.update(solar=generated * 4000, home=None, draw=None, export=None,
+                        label=stamp.strftime("%d/%m · %H:%M") + "–" +
+                        (stamp + timedelta(minutes=15)).strftime("%H:%M"))
+            if draw is None or export is None:
+                continue
+            latest_flow.update(draw=-round(draw * 4000, 3), export=export * 4000)
+            used = round(generated - export, 6)
+            if used < 0:  # Décalage de mesure incompatible avec un site sans batterie.
+                continue
+            home[slot] = round(used + draw, 6)
+            latest_flow["home"] = home[slot] * 4000
+            shared.append(generated)
+            own.append(used)
+        production.extend(pv)
+        consumption.extend(home)
         labels.append(day.strftime("%d/%m"))
         for flow, bins in quarters.items():
             valid = [v for v in bins if v is not None]
@@ -107,7 +155,17 @@ def dashboard(days, end):
         labels = [f"{h:02d}:{m:02d}" for h in range(24) for m in (0, 15, 30, 45)]
         series = {flow: [round(v, 3) if v is not None else None for v in bins]
                   for flow, bins in quarters.items()}
-    return labels, series, cards, totals, last.get("timestamp", "")[11:19] or "—"
+    series["solar"] = production if days == 1 else [
+        measured_sum(production[i:i+96]) for i in range(0, len(production), 96)]
+    series["home"] = consumption if days == 1 else [
+        measured_sum(consumption[i:i+96]) for i in range(0, len(consumption), 96)]
+    used = measured_sum(own)
+    solar = dict(flow=latest_flow, production=measured_sum(production), home=measured_sum(consumption),
+                 available=sum(v is not None for v in production), matched=len(shared), used=used,
+                 self_rate=round(100 * sum(own) / sum(shared), 1) if sum(shared) else None,
+                 autonomy=round(100 * sum(own) / sum(v for v in consumption if v is not None), 1)
+                 if measured_sum(consumption) else None)
+    return labels, series, cards, totals, solar, last.get("timestamp", "")[11:19] or "—"
 
 
 @app.template_filter("swiss")
@@ -144,14 +202,14 @@ def index():
         caption = {0: "Aujourd’hui", 1: "Hier"}.get((today - end).days, short_date(end))
     else:
         caption = f"{short_date(start)} – {short_date(end)}"
-    labels, series, cards, totals, time = dashboard(days, end)
+    labels, series, cards, totals, solar, time = dashboard(days, end)
     shares = [None, None]
     if None not in totals and sum(totals):
         shares = [100 * v / sum(totals) for v in totals]
     return render_template_string(
         HTML, period=period, caption=caption, earlier=earlier,
         later=min(today, end + timedelta(days=days)), live=end == today,
-        labels=labels, series=series, cards=cards, totals=totals, shares=shares, time=time)
+        labels=labels, series=series, cards=cards, totals=totals, shares=shares, solar=solar, time=time)
 
 
 HTML = """<!doctype html>
@@ -213,7 +271,10 @@ footer{text-align:center;padding:10px}
 {% else %}<small>Soutirage moins injection</small>{% endif %}</div>
 <div class="plot"></div></article>
 {% endfor %}
-<article id="solar"><h2>Production solaire</h2><small>En attente des mesures de l’onduleur</small></article>
+<article id="solar"><h2>Production solaire</h2><div class="row"><small>kWh · mesures disponibles</small>
+<small><span style="color:#aa6200">● Solaire</span> &nbsp; <span class="blue">● Maison</span></small></div>
+<div class="plot"></div>
+<small>{{solar.available}} quarts solaires · {{solar.matched}} exploitables avec le réseau. Les lacunes sont exclues des cumuls.</small></article>
 </section><section>
 <article id="flows"><h2>Flux d’énergie</h2>
 <div class="flow">
@@ -222,11 +283,11 @@ footer{text-align:center;padding:10px}
 <path d="M60 166 H240" stroke="#087dc0" stroke-width="2"/>
 <path d="M240 181 H60" stroke="#008967" stroke-width="2"/>
 <path d="M156 161l8 5-8 5" fill="#087dc0"/><path d="M144 176l-8 5 8 5" fill="#008967"/></svg>
-<div class="node sun"><b><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="5"/><path d="M12 1v4m0 14v4M1 12h4m14 0h4M4 4l3 3m10 10 3 3M4 20l3-3M17 7l3-3"/></svg>—</b>Solaire</div>
+<div class="node sun"><b><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="5"/><path d="M12 1v4m0 14v4M1 12h4m14 0h4M4 4l3 3m10 10 3 3M4 20l3-3M17 7l3-3"/></svg>{{solar.flow.solar|swiss}} W</b>Solaire</div>
 <div class="node grid blue"><b><svg viewBox="0 0 24 24"><path d="M5 23 12 1l7 22M3 8h18M1 13h22M6 21l11-8M18 21 7 13"/></svg>
-{{cards[0][1]|swiss}} W<span class="green">{{cards[1][1]|swiss}} W</span></b>Réseau</div>
-<div class="node home"><b><svg viewBox="0 0 24 24"><path d="M1 12 12 2l11 10M5 9v12h14V9M10 21v-7h4v7"/></svg>—</b>Maison</div></div>
-<small>Dernière mesure · {{time}}</small></article>
+{{(solar.flow.draw if solar.flow.label else cards[0][1])|swiss}} W<span class="green">{{(solar.flow.export if solar.flow.label else cards[1][1])|swiss}} W</span></b>Réseau</div>
+<div class="node home"><b><svg viewBox="0 0 24 24"><path d="M1 12 12 2l11 10M5 9v12h14V9M10 21v-7h4v7"/></svg>{{solar.flow.home|swiss}} W</b>Maison</div></div>
+<small>{% if solar.flow.label %}Moyennes · {{solar.flow.label}}{% else %}Dernière mesure réseau · {{time}}{% endif %}</small></article>
 <article id="totals"><h2>Cumuls de la période</h2>
 <div class="meters">{% for name in ['Soutirage','Injection'] %}
 <div class="dial {{'blue' if loop.first else 'green'}}"><div style="--arc:{{(shares[loop.index0] or 0)*1.8}}deg">
@@ -237,7 +298,11 @@ footer{text-align:center;padding:10px}
 <table><tr><th>kWh</th><th>Soutirage</th><th>Injection</th></tr>
 {% for label in ['Total','HT','BT'] %}<tr><td>{{label}}</td><td>{{cards[4+loop.index0][1]|swiss}}</td><td>{{cards[7+loop.index0][1]|swiss}}</td></tr>{% endfor %}</table>
 </article>
-<article id="electric"><h2>Mesures du réseau</h2>
+<article id="pvstats"><h2>Bilan solaire</h2>
+<table>{% for name,value,unit in [('Production mesurée',solar.production,'kWh'),('Maison',solar.home,'kWh'),('Autoconsommée',solar.used,'kWh'),('Autoconsommation',solar.self_rate,'%'),('Autonomie',solar.autonomy,'%')] %}
+<tr><td>{{name}}</td><td>{{value|swiss}} {{unit}}</td></tr>{% endfor %}</table>
+<small>Maison et ratios estimés sur {{solar.matched}} quarts communs valides.</small></article>
+<article id="electric"><h2>Mesures du réseau</h2><small>Dernière mesure · {{time}}</small>
 {% for name,value,unit,color in cards[:4] %}<div class="row" style="padding:5px 0">{{name}}<b>{{value|swiss}} {{unit}}</b></div>{% endfor %}</article>
 </section></main>
 <footer>Déplacez les blocs avec ⠿ · Disposition enregistrée sur cet appareil</footer>
@@ -252,7 +317,8 @@ const net=data.soutiree.map((v,i)=>{
 });
 function draw(plot){
   const bars=plot.parentNode.id==='energy';
-  const values=(bars?[...data.soutiree,...data.injectee.map(v=>v==null?null:-v)]:net).filter(v=>v!=null);
+  const solar=plot.parentNode.id==='solar';
+  const values=(solar?[...data.solar,...data.home]:bars?[...data.soutiree,...data.injectee.map(v=>v==null?null:-v)]:net).filter(v=>v!=null);
   if(!values.length){plot.textContent='Aucune mesure pour cette période';return}
   const w=plot.clientWidth,h=plot.clientHeight, left=58;
   const step=(w-left-8)/labels.length;
@@ -270,7 +336,13 @@ function draw(plot){
   let line='';
   labels.forEach((label,i)=>{
     if(i%stride===0 && x(i)<w-16)svg+='<text text-anchor="middle" x="'+x(i)+'" y="'+(h-7)+'">'+label+'</text>';
-    if(bars){
+    if(solar){
+      [data.solar[i],data.home[i]].forEach((v,j)=>{
+        if(v==null)return;
+        const barHeight=Math.max(1,y(0)-y(v));
+        svg+='<rect x="'+(x(i)+(j-1)*step*.42)+'" y="'+(y(0)-barHeight)+'" width="'+step*.41+'" height="'+barHeight+'" fill="'+(j?'#087dc0':'#ee970e')+'"/>';
+      });
+    }else if(bars){
       [data.soutiree[i],-data.injectee[i]].forEach((v,j)=>{
         if(v)svg+='<rect x="'+(x(i)-step*.4)+'" y="'+Math.min(y(0),y(v))+'" width="'+step*.8+'" height="'+Math.abs(y(v)-y(0))+'" fill="'+(j?'#10a47f':'#239dda')+'"/>';
       });
@@ -285,7 +357,7 @@ function draw(plot){
     const i=Math.floor((e.clientX-plot.getBoundingClientRect().left-left)/step);
     tip.hidden=i<0||i>=labels.length;
     if(tip.hidden)return;
-    tip.textContent=labels[i]+(bars?' · Soutirage '+fmt(data.soutiree[i])+' kWh\\nInjection '+fmt(data.injectee[i]):' · Bilan '+fmt(net[i]))+' kWh';
+    tip.textContent=labels[i]+(solar?' · Solaire '+fmt(data.solar[i])+' kWh\\nMaison '+fmt(data.home[i]):bars?' · Soutirage '+fmt(data.soutiree[i])+' kWh\\nInjection '+fmt(data.injectee[i]):' · Bilan '+fmt(net[i]))+' kWh';
     tip.style.left=Math.max(0,Math.min(w-tip.offsetWidth,x(i)))+'px';
   };
   plot.onpointerleave=()=>tip.hidden=true;
@@ -359,4 +431,3 @@ if __name__ == "__main__":
         parser.error("Le port doit être compris entre 1 et 65535.")
     DATA_DIR = os.path.expanduser(args.data_dir)
     app.run(host="0.0.0.0", port=args.port)
-
