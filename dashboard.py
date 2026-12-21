@@ -3,6 +3,7 @@
 
 from flask import Flask, render_template_string, request
 from math import isfinite
+import argparse
 import csv
 import os
 from datetime import datetime, date, timedelta
@@ -31,17 +32,17 @@ def number(value):
 
 
 def read_day(day, previous):
-    """Attribue chaque écart à l'heure du second relevé."""
-    hourly = {flow: [None] * 24 for flow in FLOWS}
+    """Attribue chaque écart au quart d'heure du second relevé."""
+    quarters = {flow: [None] * 96 for flow in FLOWS}
     last = {}
     counters = {}
     path = file_for_day(day)
     if not path:
-        return hourly, last, counters
+        return quarters, last, counters
     try:
         source = open(path, newline="", encoding="utf-8-sig")
     except FileNotFoundError:  # rotation en cours
-        return hourly, last, counters
+        return quarters, last, counters
 
     with source:
         for row in csv.DictReader(source):
@@ -54,7 +55,7 @@ def read_day(day, previous):
             if stamp.date() != day:
                 continue
             last = row
-            hour = stamp.hour
+            slot = stamp.hour * 4 + stamp.minute // 15
             for flow in FLOWS:
                 prefix = f"energy_{flow}_"
                 total = number(row.get(prefix + "totale_kwh"))
@@ -66,9 +67,9 @@ def read_day(day, previous):
                 before = counters.get(flow, previous.get(flow))
                 counters[flow] = total
                 if before is not None and total >= before:
-                    bins = hourly[flow]
-                    bins[hour] = (bins[hour] or 0) + total - before
-    return hourly, last, counters
+                    bins = quarters[flow]
+                    bins[slot] = (bins[slot] or 0) + total - before
+    return quarters, last, counters
 
 
 def dashboard(days):
@@ -79,14 +80,17 @@ def dashboard(days):
     series = {flow: [] for flow in FLOWS}
     for i in range(days):
         day = start + timedelta(days=i)
-        hourly, last, previous = read_day(day, previous)
+        quarters, last, previous = read_day(day, previous)
         labels.append(day.strftime("%d/%m"))
-        for flow, bins in hourly.items():
+        for flow, bins in quarters.items():
             valid = [v for v in bins if v is not None]
             series[flow].append(round(sum(valid), 3) if valid else None)
 
+    power = number(last.get("power_w"))
+    if power:
+        power = -abs(power)
     cards = [
-        ("Puissance soutirée", number(last.get("power_w")), "W", "pow"),
+        ("Puissance soutirée", power, "W", "pow"),
         ("Puissance injectée", number(last.get("power_injected_w")), "W", "volt"),
         ("Soutirage du jour", series["soutiree"][-1], "kWh", "day"),
         ("Injection du jour", series["injectee"][-1], "kWh", "curr"),
@@ -94,15 +98,22 @@ def dashboard(days):
         ("Courant moyen", number(last.get("current_a")), "A", ""),
     ]
     for flow, label in zip(FLOWS, ("Soutirage", "Injection")):
-        for key, tariff in (("totale", "total"), ("hp", "HP"), ("hc", "HC")):
+        for key, tariff in (("totale", "total"), ("hp", "HT"), ("hc", "BT")):
             value = number(last.get(f"energy_{flow}_{key}_kwh"))
             cards.append((f"{label} · index {tariff}", value, "kWh", ""))
 
     if days == 1:
-        labels = [f"{h}h" for h in range(24)]
+        labels = [f"{h:02d}:{m:02d}" for h in range(24) for m in (0, 15, 30, 45)]
         series = {flow: [round(v, 3) if v is not None else None for v in bins]
-                  for flow, bins in hourly.items()}
+                  for flow, bins in quarters.items()}
     return labels, series, cards, last.get("timestamp", "")[11:19] or "—"
+
+
+@app.template_filter("swiss")
+def swiss(value):
+    if value is None:
+        return "—"
+    return f"{value:,.3f}".rstrip("0").rstrip(".").replace(",", "'")
 
 
 HTML = """<!doctype html><html lang="fr"><head>
@@ -128,6 +139,7 @@ h1{font-size:18px;font-weight:600;margin-bottom:14px}
 .tile-volt{background:linear-gradient(135deg,#2d8f6f,#3bb98f)}
 .tile-curr{background:linear-gradient(135deg,#c47a2d,#e0953b)}
 .tile-pow .label,.tile-day .label,.tile-volt .label,.tile-curr .label{color:rgba(255,255,255,.8)}
+.tile-pow .unit,.tile-day .unit,.tile-volt .unit,.tile-curr .unit{color:#fafafa}
 .chart-card{grid-column:1/-1}
 canvas{max-height:300px}
 .foot{color:var(--mut);font-size:12px;margin-top:12px}
@@ -143,7 +155,7 @@ canvas{max-height:300px}
 <div class="grid">
   {% for label, value, unit, color in cards %}
   <div class="card tile-{{color}}"><div class="label">{{label}}</div>
-    <div class="val">{{value if value is not none else '—'}}<span class="unit">{{unit}}</span></div></div>
+    <div class="val">{{value|swiss}}<span class="unit">{{unit}}</span></div></div>
   {% endfor %}
 </div>
 
@@ -158,13 +170,14 @@ canvas{max-height:300px}
 const labels = {{chart_labels|tojson}};
 const values = {{chart_values|tojson}};
 document.getElementById('now').textContent = new Date().toLocaleDateString('fr-CH');
+const formatNumber = n => n.toLocaleString('en-US', {maximumFractionDigits: 3}).replaceAll(",", "'");
 new Chart(document.getElementById('bar'),{
   type:'bar',
   data:{labels:labels,
     datasets:[{label:'Soutirage',data:values.soutiree,backgroundColor:'#4f8cff',borderRadius:4},
               {label:'Injection',data:values.injectee,backgroundColor:'#3bb98f',borderRadius:4}]},
-  options:{plugins:{legend:{labels:{color:'#e6e9ef'}}},
-    scales:{y:{grid:{color:'#2a2e37'},ticks:{color:'#8b93a1'}},
+  options:{plugins:{tooltip:{callbacks:{label:c=>c.dataset.label+' · '+formatNumber(c.parsed.y)+' kWh'}},legend:{labels:{color:'#e6e9ef'}}},
+    scales:{y:{grid:{color:'#2a2e37'},ticks:{callback:formatNumber,color:'#8b93a1'}},
             x:{grid:{display:false},ticks:{color:'#8b93a1'}}}}
 });
 </script></body></html>"""
@@ -176,13 +189,18 @@ def index():
     period = request.args.get("period", "day")
     days = {"week": 7, "month": 30}.get(period, 1)
     chart_labels, chart_values, cards, time = dashboard(days)
-    title = "Énergie par heure (kWh)" if days == 1 else f"Énergie par jour — {days} jours (kWh)"
+    title = "Énergie par quart d’heure (kWh)" if days == 1 else f"Énergie par jour — {days} jours (kWh)"
     return render_template_string(
         HTML, cards=cards, time=time, period=period,
         chart_labels=chart_labels, chart_values=chart_values, title=title)
         
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000)
-
-
+    parser = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    parser.add_argument("--data-dir", default=DATA_DIR, help="Dossier des fichiers CSV")
+    parser.add_argument("--port", type=int, default=5000, help="Port HTTP")
+    args = parser.parse_args()
+    if not 1 <= args.port <= 65535:
+        parser.error("Le port doit être compris entre 1 et 65535.")
+    DATA_DIR = os.path.expanduser(args.data_dir)
+    app.run(host="0.0.0.0", port=args.port)
