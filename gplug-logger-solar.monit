@@ -1,8 +1,10 @@
-# Installation : /etc/monit/conf-available/gplug-logger-solar
-# systemd gère les relances. Monit utilise les alertes globales existantes.
-check program gplug-logger-solar with path "/usr/bin/systemctl is-active --quiet gplug-logger-solar.service"
+# Collecte SolarEdge lancée par systemd. Exclure les tests manuels --once.
+check process gplug-logger-solar matching "^/usr/bin/python3 -u /home/pi/gPlug/logger_solar[.]py --data-dir /home/pi/gPlug/data$"
     group gplug
-    if status != 0 for 2 cycles then alert
+    start program = "/bin/systemctl start gplug-logger-solar.service"
+    stop program  = "/bin/systemctl stop gplug-logger-solar.service"
+    if does not exist for 3 cycles then restart
+    if 3 restarts within 5 cycles then alert
 
 # Le résumé est réécrit après chaque collecte réussie (45 min), même la nuit.
 check file gplug-solar-overview with path /home/pi/gPlug/data/solar_overview.json
