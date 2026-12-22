@@ -1,0 +1,11 @@
+[Unit]
+Description=GPlug Dashboard on Web
+After=network.target mosquitto.service
+
+[Service]
+ExecStart=/usr/bin/python3 /home/pi/gPlug/dashboard.py
+Restart=on-failure
+User=pi
+
+[Install]
+WantedBy=multi-user.target

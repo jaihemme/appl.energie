@@ -1,0 +1,2 @@
+check file test_mail with path /tmp/monit_test_inexistant
+if does not exist then alert
