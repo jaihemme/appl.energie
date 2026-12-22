@@ -1,33 +1,17 @@
-Script logger.py
-================
+Énergie de Cottens
+==================
 
-configurer: BROKER, TOPIC, ...
+Point d’entrée : docs/README.md
 
-Lancer en service systemd (démarrage auto)
+- Installation et accès SolarEdge dans docs/installation.md
+- Tableau de bord et calculs dans docs/donnees.md
+- Services, surveillance et dépannage dans docs/exploitation.md
+- Conventions de développement et de version dans AGENTS.md
 
-sudo vi /etc/systemd/system/gplug-logger.service
+Depuis la racine du dépôt, sur macOS ou Linux :
 
-[Unit]
-Description=GPlug MQTT Logger
-After=network.target mosquitto.service
+    python3 -m venv .venv
+    .venv/bin/python -m pip install -r requirements.txt
+    .venv/bin/python -m unittest discover -s tests -v
 
-[Service]
-ExecStart=/usr/bin/python3 /home/pi/gPlug/logger.py
-Restart=on-failure
-User=pi
-
-[Install]
-WantedBy=multi-user.target
-
-
-Activation
-----------
-sudo systemctl daemon-reload
-sudo systemctl enable gplug-logger
-sudo systemctl start gplug-logger
-sudo systemctl status gplug-logger
-
-Vérification
-------------
-
-tail -f /home/pi/gPlug/data/energy.csv
+Les tests fonctionnent hors ligne après installation des dépendances.

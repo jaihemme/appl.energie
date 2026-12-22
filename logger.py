@@ -97,13 +97,17 @@ def on_message(client, userdata, msg):
         print(f"Erreur: {e}")
 
 
-os.makedirs(DATA_DIR, exist_ok=True)
-if not os.path.exists(CSV_FILE):
-    write_header(CSV_FILE)
+def main():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    if not os.path.exists(CSV_FILE):
+        write_header(CSV_FILE)
 
-client = mqtt.Client(callback_api_version=mqtt.CallbackAPIVersion.VERSION2)
-client.on_connect = on_connect
-client.on_message = on_message
-client.connect(BROKER, 1883, 60)
-client.loop_forever()
+    client = mqtt.Client(callback_api_version=mqtt.CallbackAPIVersion.VERSION2)
+    client.on_connect = on_connect
+    client.on_message = on_message
+    client.connect(BROKER, 1883, 60)
+    client.loop_forever()
 
+
+if __name__ == "__main__":
+    main()

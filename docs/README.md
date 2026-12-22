@@ -1,6 +1,6 @@
 # Énergie de Cottens
 
-Ce dossier décrit la version [b0cb427](https://github.com/jaihemme/appl.energie/tree/b0cb42703da087a81b6cd63ab57e8536b8470daa) et l’installation déclarée sur `pi2.local`. La collecte MQTT et l’autorisation SolarEdge ont été confirmées sur le Raspberry Pi. Les fichiers du dépôt décrivent la configuration prévue. Pour vérifier les services réellement actifs, utiliser les commandes ci-dessous.
+Ce dossier décrit les scripts de cette révision et l’installation déclarée sur `pi2.local`. La collecte MQTT et l’autorisation SolarEdge ont été confirmées sur le Raspberry Pi. Les fichiers du dépôt décrivent la configuration prévue. Pour vérifier les services réellement actifs, utiliser les commandes ci-dessous.
 
 ## Par où commencer ?
 
@@ -56,4 +56,18 @@ On attend trois lignes `active`, un compteur qui progresse, un résumé solaire 
 | `~/.monitrc` et `~/monit/conf.d/` | Configuration Monit du compte `pi` |
 | `~/.config/cottens/` | Identifiants et jetons SolarEdge privés |
 
-Ne jamais publier les secrets, les jetons ou une URL de retour OAuth. Le fichier [.gitignore](../.gitignore) couvre uniquement `data/`. Sauvegarder les mesures séparément du dépôt.
+Ne jamais publier les secrets, les jetons ou une URL de retour OAuth. Le fichier [.gitignore](../.gitignore) exclut les mesures, les secrets courants et les fichiers de travail. Vérifier les fichiers ajoutés à Git avant chaque publication. Sauvegarder les mesures séparément du dépôt.
+
+## Développement et versions
+
+Le fichier [AGENTS.md](../AGENTS.md) décrit les conventions et la numérotation des versions. Les [tests automatisés](../tests/) s’exécutent sur Mac ou Linux avec les [dépendances du projet](../requirements.txt). Voir [Installation](installation.md) pour les commandes.
+
+Pour retrouver la version de la copie locale, exécuter les commandes suivantes depuis le dépôt.
+
+```bash
+git fetch origin --tags
+git describe --tags --always --dirty
+git tag --points-at HEAD
+```
+
+Un nom comme `V20261222-1` désigne la première version marquée le 22 décembre 2026 à Cottens. Si la dernière commande ne renvoie rien, le commit courant ne porte aucun tag. Récupérer les tags ne change ni le code local ni les processus en cours.

@@ -92,13 +92,26 @@ Le fichier `tokens-<site>.json` contient les jetons renouvelés automatiquement.
 
 Pour démarrer les services, suivre [la procédure systemd](exploitation.md).
 
+## Installer les dépendances et exécuter les tests
+
+Sur macOS ou Linux, depuis la racine du projet, utiliser un environnement virtuel. Dans PyCharm, sélectionner le même interpréteur. Les intervalles de versions de [requirements.txt](../requirements.txt) couvrent Flask, Paho MQTT et la base des fuseaux horaires. Le module unittest est fourni avec Python.
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m pip check
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+Les [tests réseau et dashboard](../tests/test_energie.py) couvrent notamment le démarrage MQTT simulé, les index, la rotation des archives, les lacunes et les trois vues Flask. Les [tests SolarEdge](../tests/test_solaire.py) vérifient la synchronisation, les corrections tardives, la rotation, le renouvellement OAuth et le plafond local.
+
+Après installation, la suite fonctionne sans Internet, clé SolarEdge, courtier MQTT ni copie des mesures. Elle ne contrôle pas les services du Raspberry Pi ou le rendu JavaScript. Pour valider une modification visuelle, ouvrir les trois vues avec les données de test et vérifier les infobulles, la navigation et les widgets.
+
 ## Tester le dashboard sur Mac avec PyCharm
 
 Depuis le dossier du projet, copier les mesures du Pi dans un dossier de test distinct. Les jetons et le fichier SMTP restent sur le Pi.
 
 ```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install Flask
 mkdir -p data/test
 rsync -av --include='energy*.csv' --include='energie*.csv' --include='solar*.csv' --exclude='*' pi@pi2.local:/home/pi/gPlug/data/ ./data/test/
 .venv/bin/python dashboard.py --data-dir ./data/test --port 5001

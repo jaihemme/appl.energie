@@ -1,1 +1,45 @@
+# Mesures et état local des collecteurs
 data/
+energy*.csv
+energie*.csv
+solar*.csv
+solar_overview.json
+.solar_calls.json
+.solar_v2_sync
+.solar_sync
+.solar.lock
+
+# Identifiants et configuration privée
+.env
+.env.*
+*.env
+!.env.example
+tokens-*.json
+tokens-*.lock
+.monitrc
+alerts.conf
+*.pem
+*.key
+
+# Python et tests
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+*.egg-info/
+build/
+dist/
+
+# macOS, PyCharm, journaux et copies de travail
+.DS_Store
+.idea/
+*.iml
+*.log
+*.log.*
+*.swp
+*~
+*.py-debug
