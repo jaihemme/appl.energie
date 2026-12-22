@@ -1,0 +1,12 @@
+# ─── Logger GPlug ──────────────────────────────────────
+check process gplug-logger matching "logger.py"
+    start program = "/usr/bin/sudo /bin/systemctl start gplug-logger"
+    stop program  = "/usr/bin/sudo /bin/systemctl stop gplug-logger"
+    if does not exist for 3 cycles
+        then restart
+    if 3 restarts within 5 cycles
+        then alert
+
+# ─── Fichier CSV (détecte un blocage du logger) ────────
+check file energy_csv with path /home/pi/gPlug/data/energy.csv
+    if timestamp > 120 seconds then alert
