@@ -51,7 +51,7 @@ On attend trois lignes `active`, un compteur qui progresse, un résumé solaire 
 |---|---|
 | `/home/pi/gPlug/` | Dépôt sur le Raspberry Pi |
 | `/home/pi/gPlug/data/` | Mesures, archives et état de synchronisation, exclus de Git |
-| [services/](../services/) | Trois unités systemd, trois contrôles Monit et un test d’alerte |
+| [services/](../services/) | [Correspondance des fichiers et services actifs](exploitation.md#fichiers-du-dépôt-et-noms-en-production) et [test d’alerte](../services/test_mail.monit) |
 | `/etc/systemd/system/` | Unités installées sur le Pi |
 | `~/.monitrc` et `~/monit/conf.d/` | Configuration Monit du compte `pi` |
 | `~/.config/cottens/` | Identifiants et jetons SolarEdge privés |
