@@ -1,0 +1,12 @@
+# Installation : /etc/monit/conf-available/gplug-logger-solar
+# systemd gère les relances. Monit utilise les alertes globales existantes.
+check program gplug-logger-solar with path "/usr/bin/systemctl is-active --quiet gplug-logger-solar.service"
+    group gplug
+    if status != 0 for 2 cycles then alert
+
+# Le résumé est réécrit après chaque collecte réussie (45 min), même la nuit.
+check file gplug-solar-overview with path /home/pi/gPlug/data/solar_overview.json
+    group gplug
+    if does not exist for 2 cycles then alert
+    if size = 0 then alert
+    if timestamp > 120 minutes then alert
